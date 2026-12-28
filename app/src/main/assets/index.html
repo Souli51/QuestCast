@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>QuestCast</title>
+<style>
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;height:100dvh;background:#0a1411;color:#eef7f3;font:18px/1.45 system-ui,sans-serif;overflow:hidden}
+video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000}
+form{position:relative;max-width:22rem;margin:0 auto;padding:18dvh 1.5rem 0}
+h1{font-size:2rem;margin:0 0 .5rem}
+label{display:block;margin:1.5rem 0 .4rem}
+input,button{font:inherit;width:100%;min-height:3rem;border-radius:.5rem;border:1px solid #4b6b60;padding:.5rem 1rem}
+input{background:#10211c;color:inherit;font-size:1.6rem;letter-spacing:.3em;text-align:center}
+button{background:#5ce0a8;color:#08241a;border:0;font-weight:600;margin-top:.8rem;cursor:pointer}
+button:disabled{opacity:.6}
+:focus-visible{outline:3px solid #fff;outline-offset:2px}
+#msg{min-height:3em;color:#ffc9b8}
+#bar{position:absolute;left:0;right:0;bottom:0;display:flex;gap:1rem;align-items:center;justify-content:space-between;padding:.6rem 1rem calc(.6rem + env(safe-area-inset-bottom));background:#0a1411cc;transition:opacity .2s}
+#bar.off{opacity:0;pointer-events:none}
+#bar button{width:auto;margin:0;padding:.3rem 1rem;min-height:2.75rem}
+#btns{display:flex;gap:.6rem;flex-shrink:0}
+#stats{font-size:.9rem;font-variant-numeric:tabular-nums}
+</style>
+</head>
+<body>
+<video id="v" autoplay playsinline muted hidden></video>
+<form id="f">
+  <h1>QuestCast</h1>
+  <div>Entre le code affiché dans le casque.</div>
+  <label for="pin">Code à 6 chiffres</label>
+  <input id="pin" inputmode="numeric" autocomplete="off" maxlength="6" pattern="[0-9]{6}" required autofocus>
+  <button id="go">Regarder</button>
+  <p id="msg" role="status"></p>
+</form>
+<div id="bar" hidden><span id="stats"></span><span id="btns"><button id="snd" type="button">Couper le son</button><button id="fs" type="button">Plein écran</button></span></div>
+<script>
+const $ = id => document.getElementById(id), v = $('v');
+let pc, timer, hide, last, lostTimer, ac, gain, playAt, lastNo;
+
+$('f').onsubmit = async e => {
+  e.preventDefault();
+  $('go').disabled = true;
+  $('msg').textContent = 'Connexion…';
+  startSound(); // doit partir du clic, sinon le navigateur bloque le son
+  try { await connect($('pin').value); }
+  catch (err) { end(err instanceof TypeError ? 'Casque introuvable. Vérifie que la diffusion tourne et que le Wi-Fi est le même.' : err.message); }
+};
+
+async function connect(pin) {
+  const c = pc = new RTCPeerConnection();
+  const t = c.addTransceiver('video', {direction: 'recvonly'});
+  const son = c.createDataChannel('son', {ordered: false, maxRetransmits: 0});
+  son.binaryType = 'arraybuffer';
+  son.onmessage = e => c === pc && playChunk(e.data);
+  // H.264 d'abord : c'est le format encodé par la puce du casque.
+  const codecs = RTCRtpReceiver.getCapabilities('video').codecs;
+  const h264 = x => x.mimeType.toLowerCase() === 'video/h264';
+  t.setCodecPreferences?.([...codecs.filter(h264), ...codecs.filter(x => !h264(x))]);
+  c.ontrack = e => {
+    // Aucune mise en réserve d'images : on affiche dès que possible.
+    if ('jitterBufferTarget' in e.receiver) e.receiver.jitterBufferTarget = 0;
+    if ('playoutDelayHint' in e.receiver) e.receiver.playoutDelayHint = 0;
+    v.srcObject = new MediaStream([e.track]);
+  };
+  c.onconnectionstatechange = () => {
+    if (c !== pc) return;
+    clearTimeout(lostTimer);
+    if (c.connectionState === 'connected') show();
+    if (c.connectionState === 'failed') end('Connexion perdue. Appuie sur Regarder pour revenir.');
+    if (c.connectionState === 'disconnected') lostTimer = setTimeout(() => end('Connexion perdue. Appuie sur Regarder pour revenir.'), 5000);
+  };
+  await c.setLocalDescription(await c.createOffer());
+  await new Promise(ok => {
+    if (c.iceGatheringState === 'complete') return ok();
+    c.onicegatheringstatechange = () => c.iceGatheringState === 'complete' && ok();
+    setTimeout(ok, 2000);
+  });
+  const r = await fetch('/offer', {method: 'POST', headers: {'X-Pin': pin}, body: c.localDescription.sdp});
+  const body = await r.text();
+  if (!r.ok) throw new Error(body);
+  await c.setRemoteDescription({type: 'answer', sdp: body});
+}
+
+// Son brut : 48 kHz, stéréo, 16 bits, par paquets de 5 ms numérotés.
+const RATE = 48000, CHUNK = 0.005, START = 0.04, MAX = 0.12;
+function startSound() {
+  if (!ac) {
+    ac = new (window.AudioContext || webkitAudioContext)({sampleRate: RATE, latencyHint: 'interactive'});
+    gain = ac.createGain(); gain.connect(ac.destination);
+  }
+  ac.resume(); playAt = 0; lastNo = null;
+}
+function playChunk(data) {
+  const no = new DataView(data).getInt32(0, true);
+  if (lastNo !== null) {
+    if (no <= lastNo) return;              // arrivé trop tard
+    playAt += (no - lastNo - 1) * CHUNK;   // paquets perdus : silence
+  }
+  lastNo = no;
+  const now = ac.currentTime;
+  if (playAt < now) playAt = now + START;
+  if (playAt > now + MAX) { playAt = now + START; return; } // retard accumulé : on rattrape
+  const pcm = new Int16Array(data, 4), n = pcm.length / 2, buf = ac.createBuffer(2, n, RATE);
+  for (let ch = 0; ch < 2; ch++) {
+    const out = buf.getChannelData(ch);
+    for (let i = 0; i < n; i++) out[i] = pcm[2 * i + ch] / 32768;
+  }
+  const src = ac.createBufferSource();
+  src.buffer = buf; src.connect(gain); src.start(playAt);
+  playAt += CHUNK;
+}
+$('snd').onclick = () => {
+  const off = gain.gain.value > 0;
+  gain.gain.value = off ? 0 : 1;
+  $('snd').textContent = off ? 'Remettre le son' : 'Couper le son';
+};
+
+function show() {
+  $('f').hidden = true; v.hidden = false; $('bar').hidden = false;
+  v.play().catch(() => {});
+  last = null; clearInterval(timer); timer = setInterval(stats, 1000);
+  wakeBar();
+}
+
+function end(message) {
+  clearInterval(timer); clearTimeout(lostTimer);
+  const old = pc; pc = null; old?.close();
+  if (document.fullscreenElement) document.exitFullscreen();
+  v.hidden = true; $('bar').hidden = true; $('f').hidden = false;
+  $('go').disabled = false; $('msg').textContent = message;
+}
+
+async function stats() {
+  const c = pc; if (!c) return;
+  let s, rtt;
+  (await c.getStats()).forEach(x => {
+    if (x.type === 'inbound-rtp' && x.kind === 'video') s = x;
+    if (x.type === 'candidate-pair' && x.nominated && x.currentRoundTripTime != null) rtt = x.currentRoundTripTime;
+  });
+  if (!s) return;
+  if (last) {
+    const frames = s.framesDecoded - last.framesDecoded, out = s.jitterBufferEmittedCount - last.jitterBufferEmittedCount;
+    const ms = 1000 * ((rtt || 0) / 2 + (out ? (s.jitterBufferDelay - last.jitterBufferDelay) / out : 0)
+      + (frames ? (s.totalDecodeTime - last.totalDecodeTime) / frames : 0));
+    const mbps = (s.bytesReceived - last.bytesReceived) * 8 / (s.timestamp - last.timestamp) / 1000;
+    $('stats').textContent = `${s.frameHeight || 0}p · ${s.framesPerSecond || 0} i/s · ${mbps.toFixed(1)} Mb/s · réseau + décodage ${Math.round(ms)} ms`;
+  }
+  last = s;
+}
+
+function wakeBar() {
+  $('bar').classList.remove('off'); clearTimeout(hide);
+  hide = setTimeout(() => $('bar').classList.add('off'), 4000);
+}
+addEventListener('pointermove', wakeBar); addEventListener('pointerdown', wakeBar); addEventListener('keydown', wakeBar);
+$('fs').onclick = async () => {
+  if (document.fullscreenElement) return document.exitFullscreen();
+  if (!document.documentElement.requestFullscreen) return v.webkitEnterFullscreen?.();
+  await document.documentElement.requestFullscreen();
+  screen.orientation?.lock?.('landscape').catch(() => {});
+};
+</script>
+</body>
+</html>
